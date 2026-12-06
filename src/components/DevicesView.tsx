@@ -112,7 +112,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const handleCreateDevice = (e: React.FormEvent) => {
     e.preventDefault();
-    const macClean = newMac.trim() || '8a:44:21:c0:19:02';
+    const macClean = newMac.trim();
+    if (!macClean) return;
     const isCable = newBand === 'LAN Cable';
     const finalAccess: AccessState = isCable ? 'approved' : newState;
 

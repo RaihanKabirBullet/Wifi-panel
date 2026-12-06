@@ -31,7 +31,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 type ActiveTab = 'gate' | 'devices' | 'router';
 
-const STORAGE_KEY = 'netisgate_n2_state_v2';
+const STORAGE_KEY = 'netisgate_n2_state_v3';
 
 interface PersistedState {
   profile: RouterProfile;
@@ -61,6 +61,19 @@ function loadInitialState(): PersistedState {
             parsed.devices,
             parsed.profile.autoAllowCableConnections ?? true
           ),
+        };
+      }
+    }
+    // Clear legacy cached fake devices while keeping user's router profile if present
+    const legacyRaw = localStorage.getItem('netisgate_n2_state_v2') || localStorage.getItem('netisgate_n2_state_v1');
+    localStorage.removeItem('netisgate_n2_state_v1');
+    localStorage.removeItem('netisgate_n2_state_v2');
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as Partial<PersistedState>;
+      if (legacy.profile) {
+        return {
+          profile: legacy.profile,
+          devices: [],
         };
       }
     }
@@ -124,13 +137,37 @@ export default function App() {
 
   const handleRefreshLiveClients = async () => {
     setIsPolling(true);
+    setSyncStatus({
+      state: 'syncing',
+      message: `Polling ${profile.routerIp} for live MAC addresses...`,
+      lastSyncedAt: syncStatus.lastSyncedAt,
+    });
+
     const result = await fetchLiveClientsFromRouter(profile, devices);
     setIsPolling(false);
 
+    const nowStr = new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
     if (result.ok) {
       setDevices(result.devices);
+      if (result.updatedProfile) {
+        setProfile(result.updatedProfile);
+      }
+      setSyncStatus({
+        state: 'success',
+        message: result.message,
+        lastSyncedAt: nowStr,
+      });
       showToast('ok', result.message);
     } else {
+      setSyncStatus({
+        state: 'error',
+        message: result.message,
+        lastSyncedAt: syncStatus.lastSyncedAt,
+      });
       showToast('warn', result.message);
     }
   };

@@ -18,7 +18,11 @@ import {
   RouterProfile,
   SyncStatus,
 } from '../types/netis';
-import { generateAndroidBridgeScript } from '../services/netisProtocol';
+import {
+  generateAndroidBridgeScript,
+  isCapacitorNative,
+  isHttpsBrowserMixedContentRisk,
+} from '../services/netisProtocol';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface RouterControlViewProps {
@@ -47,6 +51,9 @@ export const RouterControlView: React.FC<RouterControlViewProps> = ({
   const [showAdminPass, setShowAdminPass] = useState(false);
   const [showWifiPass, setShowWifiPass] = useState(false);
   const [copiedBridge, setCopiedBridge] = useState(false);
+
+  const runningNativeApk = isCapacitorNative();
+  const browserMixedRisk = isHttpsBrowserMixedContentRisk(profile);
 
   const bridgeScript = generateAndroidBridgeScript(profile.routerIp);
 
@@ -95,10 +102,32 @@ export const RouterControlView: React.FC<RouterControlViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-[#0264C8] ${isPolling ? 'animate-spin' : ''}`} />
-              <span>{isPolling ? 'Testing...' : 'Test & Scan Live MACs'}</span>
+              <span>{isPolling ? 'Connecting...' : 'Test & Scan Live MACs'}</span>
             </button>
             <PWAInstallButton />
           </div>
+        </div>
+
+        {/* Live Environment & Diagnostic Readout */}
+        <div
+          className={`rounded-xl border p-3.5 text-xs leading-relaxed ${
+            syncStatus.state === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : syncStatus.state === 'error' || browserMixedRisk
+                ? 'border-amber-200 bg-amber-50 text-amber-950'
+                : 'border-slate-200 bg-slate-50 text-slate-700'
+          }`}
+        >
+          <p className="font-semibold">
+            {runningNativeApk
+              ? 'Running inside Android APK (Native HTTP enabled — direct 192.168.1.254 connection supported).'
+              : browserMixedRisk
+                ? `Running in HTTPS Browser: Chrome blocks direct http://${profile.routerIp} requests. Install the new GitHub Android APK (CapacitorHttp enabled) or use Android Termux Bridge below.`
+                : `Connection Status: ${syncStatus.message}`}
+          </p>
+          {(syncStatus.state === 'error' || syncStatus.state === 'success') && (
+            <p className="mt-1 opacity-90">{syncStatus.message}</p>
+          )}
         </div>
 
         {/* Mode Selector */}

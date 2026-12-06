@@ -278,47 +278,56 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
             </div>
 
             <div className="divide-y divide-slate-100">
-              {devices.map((dev) => {
-                const isCable = dev.band === 'LAN Cable';
-                return (
-                  <div key={dev.id} className="py-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-slate-900 truncate">{dev.name}</span>
-                        <span className="text-xs text-slate-500 whitespace-nowrap">· {dev.band}</span>
+              {devices.length === 0 ? (
+                <div className="py-8 px-4 text-center rounded-xl bg-slate-50 border border-dashed border-slate-200">
+                  <p className="text-sm font-semibold text-slate-900">No live MAC addresses loaded yet</p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Enter your router password in Router &amp; APK and tap Scan Connected MACs while on your Wi-Fi.
+                  </p>
+                </div>
+              ) : (
+                devices.map((dev) => {
+                  const isCable = dev.band === 'LAN Cable';
+                  return (
+                    <div key={dev.id} className="py-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-bold text-slate-900 truncate">{dev.name}</span>
+                          <span className="text-xs text-slate-500 whitespace-nowrap">· {dev.band}</span>
+                        </div>
+                        <p className="text-xs font-mono text-slate-600 tabular-nums truncate">
+                          {dev.mac} · {dev.ip}
+                        </p>
                       </div>
-                      <p className="text-xs font-mono text-slate-600 tabular-nums truncate">
-                        {dev.mac} · {dev.ip}
-                      </p>
-                    </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {isCable ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 whitespace-nowrap">
-                          <Cable className="w-3.5 h-3.5" />
-                          <span>Cable Auto-Allowed</span>
-                        </span>
-                      ) : dev.accessState === 'approved' ? (
-                        <button
-                          type="button"
-                          onClick={() => onEditDevice(dev)}
-                          className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap cursor-pointer tabular-nums"
-                        >
-                          {dev.downloadLimitKbps > 0 ? formatKbps(dev.downloadLimitKbps) : 'Allowed'}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onQuickApprove(dev.id, 0)}
-                          className="min-h-[38px] px-3 rounded-lg bg-[#0264C8] text-white text-xs font-semibold hover:bg-[#0254A8] whitespace-nowrap cursor-pointer"
-                        >
-                          Allow Internet
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isCable ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                            <Cable className="w-3.5 h-3.5" />
+                            <span>Cable Auto-Allowed</span>
+                          </span>
+                        ) : dev.accessState === 'approved' ? (
+                          <button
+                            type="button"
+                            onClick={() => onEditDevice(dev)}
+                            className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap cursor-pointer tabular-nums"
+                          >
+                            {dev.downloadLimitKbps > 0 ? formatKbps(dev.downloadLimitKbps) : 'Allowed'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onQuickApprove(dev.id, 0)}
+                            className="min-h-[38px] px-3 rounded-lg bg-[#0264C8] text-white text-xs font-semibold hover:bg-[#0254A8] whitespace-nowrap cursor-pointer"
+                          >
+                            Allow Internet
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
         </section>
