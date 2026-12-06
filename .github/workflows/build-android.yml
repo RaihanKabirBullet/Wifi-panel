@@ -68,7 +68,11 @@ jobs:
 
       - name: Build Debug APK
         working-directory: android
+        env:
+          ANDROID_USER_HOME: ${{ runner.temp }}/.android
+          XDG_CONFIG_HOME: ${{ runner.temp }}/.config
         run: |
+          mkdir -p "$ANDROID_USER_HOME" "$XDG_CONFIG_HOME/.android"
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
