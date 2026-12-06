@@ -1,0 +1,12 @@
+{
+	"appId": "com.netisgate.n2",
+	"appName": "NetisGate N2",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "http",
+		"cleartext": true
+	},
+	"android": {
+		"allowMixedContent": true
+	}
+}

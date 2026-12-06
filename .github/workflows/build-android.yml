@@ -13,30 +13,39 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
+          package-manager-cache: false
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK Licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -d "$SDK_DIR" ]; then
+            echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+            SDK_BIN="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            if [ -x "$SDK_BIN" ]; then
+              yes | (sudo "$SDK_BIN" --licenses || "$SDK_BIN" --licenses) >/dev/null 2>&1 || true
+              yes | (sudo "$SDK_BIN" "platforms;android-35" "build-tools;35.0.0" || "$SDK_BIN" "platforms;android-35" "build-tools;35.0.0") >/dev/null 2>&1 || true
+            fi
+          fi
 
       - name: Install dependencies and build web bundle
         run: |
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Initialize Capacitor Android and allow HTTP router access
+      - name: Sync Capacitor Android project
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
           if [ ! -d "android" ]; then
             npx cap add android
           fi
@@ -64,7 +73,7 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
       - name: Upload NetisGate N2 APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: NetisGate-N2-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
