@@ -13,12 +13,13 @@ import {
   Cable,
   RefreshCw,
 } from 'lucide-react';
-import { ConnectedDevice, RouterProfile } from '../types/netis';
+import { ConnectedDevice, RouterProfile, SyncStatus } from '../types/netis';
 import { formatKbps } from '../services/netisProtocol';
 
 interface AccessGateViewProps {
   profile: RouterProfile;
   devices: ConnectedDevice[];
+  syncStatus: SyncStatus;
   isPolling: boolean;
   onToggleZeroTrust: () => void;
   onRefreshLiveClients: () => void;
@@ -32,6 +33,7 @@ interface AccessGateViewProps {
 export const AccessGateView: React.FC<AccessGateViewProps> = ({
   profile,
   devices,
+  syncStatus,
   isPolling,
   onToggleZeroTrust,
   onRefreshLiveClients,
@@ -71,6 +73,18 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
               Everyone can connect to <span className="font-medium text-slate-900">{profile.wireless.ssid24}</span> or{' '}
               <span className="font-medium text-slate-900">{profile.wireless.ssid5g}</span>, while Wi-Fi internet stays held
               until you click <span className="font-medium text-slate-900">Allow Internet</span>. Every wired cable connection is allowed automatically.
+            </p>
+            <p
+              className={`text-xs font-medium pt-0.5 ${
+                syncStatus.state === 'error'
+                  ? 'text-amber-700'
+                  : syncStatus.state === 'success'
+                    ? 'text-emerald-700'
+                    : 'text-slate-500'
+              }`}
+            >
+              {syncStatus.message}
+              {syncStatus.lastSyncedAt ? ` (Updated ${syncStatus.lastSyncedAt})` : ''}
             </p>
           </div>
 

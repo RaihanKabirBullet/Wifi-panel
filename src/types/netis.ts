@@ -6,7 +6,7 @@ export type DeviceCategory = 'phone' | 'laptop' | 'tv' | 'iot' | 'unknown';
 
 export type QosPriority = 'high' | 'normal' | 'low';
 
-export type ConnectionMode = 'direct' | 'bridge' | 'staged';
+export type ConnectionMode = 'direct' | 'bridge';
 
 export interface ConnectedDevice {
   id: string;
@@ -81,7 +81,7 @@ export interface NetisCgiPayload {
 }
 
 export interface SyncStatus {
-  state: 'idle' | 'syncing' | 'success' | 'error' | 'staged';
+  state: 'idle' | 'syncing' | 'success' | 'error';
   message: string;
   lastSyncedAt: string | null;
 }

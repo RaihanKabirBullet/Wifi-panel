@@ -13,7 +13,7 @@ export const OfflineIndicator: React.FC = () => {
       className="fixed bottom-20 lg:bottom-5 left-4 z-50 flex items-center gap-2 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-lg"
     >
       <WifiOff className="w-4 h-4 shrink-0" />
-      <span>Offline Mode — Local router policies staged</span>
+      <span>No Network — Connect to Netis Wi-Fi to reach 192.168.1.254</span>
     </div>
   );
 };

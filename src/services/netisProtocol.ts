@@ -1,3 +1,4 @@
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import {
   BandType,
   ConnectedDevice,
@@ -16,8 +17,11 @@ export function formatKbps(kbps: number): string {
 
 export function isCapacitorNative(): boolean {
   if (typeof window === 'undefined') return false;
-  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-  return Boolean(cap?.isNativePlatform?.());
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
 }
 
 export function isHttpsBrowserMixedContentRisk(profile: RouterProfile): boolean {
@@ -34,6 +38,9 @@ function getTargetEndpoint(profile: RouterProfile, cgiPath: string): string {
   return `http://${profile.routerIp}${cgiPath}`;
 }
 
+// In-memory session cookie captured from native CapacitorHttp responses
+let capturedSessionCookie = '';
+
 function buildHeaders(
   profile: RouterProfile,
   contentType?: string
@@ -48,7 +55,92 @@ function buildHeaders(
   if (profile.adminUsername.trim() && profile.adminPassword.trim()) {
     headers.Authorization = `Basic ${btoa(`${profile.adminUsername}:${profile.adminPassword}`)}`;
   }
+  if (capturedSessionCookie) {
+    headers.Cookie = capturedSessionCookie;
+  }
   return headers;
+}
+
+interface HttpResult {
+  status: number;
+  ok: boolean;
+  bodyText: string;
+}
+
+function captureCookieFromHeaders(headers: Record<string, string> | undefined): void {
+  if (!headers) return;
+  for (const [key, val] of Object.entries(headers)) {
+    if (key.toLowerCase() === 'set-cookie' && val) {
+      const firstPart = val.split(';')[0]?.trim();
+      if (firstPart) {
+        capturedSessionCookie = firstPart;
+      }
+    }
+  }
+}
+
+/**
+ * Executes HTTP requests against the Netis N2v2 router using Android native
+ * CapacitorHttp when running inside the compiled APK, bypassing WebView CORS.
+ */
+async function routerHttpRequest(params: {
+  profile: RouterProfile;
+  path: string;
+  method: 'GET' | 'POST';
+  body?: string;
+  contentType?: string;
+  timeoutMs?: number;
+}): Promise<HttpResult> {
+  const url = getTargetEndpoint(params.profile, params.path);
+  const headers = buildHeaders(params.profile, params.contentType);
+  const timeout = params.timeoutMs ?? 5000;
+
+  if (isCapacitorNative()) {
+    const res = await CapacitorHttp.request({
+      url,
+      method: params.method,
+      headers,
+      data: params.method === 'POST' ? params.body : undefined,
+      connectTimeout: timeout,
+      readTimeout: timeout,
+      responseType: 'text',
+    });
+
+    captureCookieFromHeaders(res.headers);
+    const bodyText =
+      typeof res.data === 'string'
+        ? res.data
+        : res.data != null
+          ? JSON.stringify(res.data)
+          : '';
+
+    return {
+      status: res.status,
+      ok: res.status >= 200 && res.status < 300,
+      bodyText,
+    };
+  }
+
+  // Browser fallback (used for Termux HTTP bridge or local HTTP dev)
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(url, {
+      method: params.method,
+      headers,
+      body: params.method === 'POST' ? params.body : undefined,
+      credentials: 'include',
+      signal: controller.signal,
+    });
+    const bodyText = await response.text();
+    return {
+      status: response.status,
+      ok: response.ok,
+      bodyText,
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 /**
@@ -180,6 +272,7 @@ export function buildNetisCgiPayloads(
 interface RawNetisClient {
   mac?: string;
   mac_addr?: string;
+  hwaddr?: string;
   ip?: string;
   ip_addr?: string;
   host?: string;
@@ -190,6 +283,9 @@ interface RawNetisClient {
   iface?: string;
   mode?: string;
 }
+
+const MAC_REGEX = /([0-9a-f]{2}[:-]){5}[0-9a-f]{2}/i;
+const IP_REGEX = /\b(?:\d{1,3}\.){3}\d{1,3}\b/;
 
 function normalizeMac(raw: string): string {
   return raw.trim().toLowerCase().replace(/-/g, ':');
@@ -215,8 +311,119 @@ function parseNetisJson(rawText: string): Record<string, unknown> | null {
   }
 }
 
+function coerceRawClient(item: unknown, bandHint?: string): RawNetisClient | null {
+  if (!item) return null;
+  if (typeof item === 'string') {
+    const macMatch = item.match(MAC_REGEX);
+    if (!macMatch) return null;
+    const ipMatch = item.match(IP_REGEX);
+    const parts = item.split(/[,|;\t ]+/).filter(Boolean);
+    const nameCandidate = parts.find(
+      (p) => !MAC_REGEX.test(p) && !IP_REGEX.test(p) && p.length > 1
+    );
+    return {
+      mac: macMatch[0],
+      ip: ipMatch?.[0],
+      hostname: nameCandidate,
+      band: bandHint,
+    };
+  }
+  if (Array.isArray(item)) {
+    const joined = item.map(String).join(' ');
+    const macMatch = joined.match(MAC_REGEX);
+    if (!macMatch) return null;
+    const ipMatch = joined.match(IP_REGEX);
+    const nameCandidate = item
+      .map(String)
+      .find((p) => !MAC_REGEX.test(p) && !IP_REGEX.test(p) && p.trim().length > 1);
+    return {
+      mac: macMatch[0],
+      ip: ipMatch?.[0],
+      hostname: nameCandidate,
+      band: bandHint,
+    };
+  }
+  if (typeof item === 'object') {
+    const obj = item as RawNetisClient;
+    const macVal = obj.mac || obj.mac_addr || obj.hwaddr;
+    if (!macVal || !MAC_REGEX.test(macVal)) return null;
+    return { ...obj, band: obj.band || bandHint };
+  }
+  return null;
+}
+
+function pickClientList(data: Record<string, unknown>, key: string, bandHint?: string): RawNetisClient[] {
+  const val = data[key];
+  let items: unknown[] = [];
+  if (Array.isArray(val)) {
+    items = val;
+  } else if (typeof val === 'string' && val.trim()) {
+    items = val.split(';').filter(Boolean);
+  } else if (val && typeof val === 'object') {
+    const nested = val as Record<string, unknown>;
+    if (Array.isArray(nested.list)) items = nested.list;
+    else if (Array.isArray(nested.data)) items = nested.data;
+  }
+  return items
+    .map((entry) => coerceRawClient(entry, bandHint))
+    .filter((entry): entry is RawNetisClient => entry !== null);
+}
+
+function extractClientArrays(data: Record<string, unknown>): {
+  wl24: RawNetisClient[];
+  wl5g: RawNetisClient[];
+  all: RawNetisClient[];
+} {
+  const wl24 = [
+    ...pickClientList(data, 'wl_sta_list', '2.4GHz'),
+    ...pickClientList(data, 'wl24_sta_list', '2.4GHz'),
+    ...pickClientList(data, 'wl_sta_24g_list', '2.4GHz'),
+    ...pickClientList(data, 'sta_list', '2.4GHz'),
+  ];
+  const wl5g = [
+    ...pickClientList(data, 'wl5g_sta_list', '5GHz'),
+    ...pickClientList(data, 'wl_5g_sta_list', '5GHz'),
+    ...pickClientList(data, 'wl_sta_5g_list', '5GHz'),
+  ];
+  const knownAll = [
+    ...pickClientList(data, 'dhcp_list'),
+    ...pickClientList(data, 'dhcp_lease_list'),
+    ...pickClientList(data, 'dhcp_client_list'),
+    ...pickClientList(data, 'dhcp_cli_list'),
+    ...pickClientList(data, 'dhcp_clients'),
+    ...pickClientList(data, 'arp_list'),
+    ...pickClientList(data, 'host_list'),
+    ...pickClientList(data, 'lan_host_list'),
+    ...pickClientList(data, 'lan_clients'),
+    ...pickClientList(data, 'client_list'),
+    ...pickClientList(data, 'online_list'),
+    ...pickClientList(data, 'online_dev_list'),
+    ...pickClientList(data, 'dev_list'),
+    ...wl24,
+    ...wl5g,
+  ];
+
+  // Fallback scan for any firmware-specific client list key (excluding static/filter rule keys)
+  const extraClients: RawNetisClient[] = [];
+  for (const key of Object.keys(data)) {
+    const lk = key.toLowerCase();
+    if (
+      (lk.includes('sta') || lk.includes('dhcp') || lk.includes('arp') || lk.includes('client') || lk.includes('host') || lk.includes('online')) &&
+      !lk.includes('filter') &&
+      !lk.includes('static') &&
+      !lk.includes('qos') &&
+      !lk.includes('rule')
+    ) {
+      const bandHint = lk.includes('5g') ? '5GHz' : lk.includes('wl') || lk.includes('sta') ? '2.4GHz' : undefined;
+      extraClients.push(...pickClientList(data, key, bandHint));
+    }
+  }
+
+  return { wl24, wl5g, all: [...knownAll, ...extraClients] };
+}
+
 function inferBand(entry: RawNetisClient, wl24Macs: Set<string>, wl5gMacs: Set<string>): BandType {
-  const mac = normalizeMac(entry.mac || entry.mac_addr || '');
+  const mac = normalizeMac(entry.mac || entry.mac_addr || entry.hwaddr || '');
   if (wl5gMacs.has(mac)) return '5GHz';
   if (wl24Macs.has(mac)) return '2.4GHz';
   const hint = `${entry.band || ''} ${entry.type || ''} ${entry.iface || ''} ${entry.mode || ''}`.toLowerCase();
@@ -225,34 +432,22 @@ function inferBand(entry: RawNetisClient, wl24Macs: Set<string>, wl5gMacs: Set<s
   return 'LAN Cable';
 }
 
-function extractClientArrays(data: Record<string, unknown>): {
-  wl24: RawNetisClient[];
-  wl5g: RawNetisClient[];
-  all: RawNetisClient[];
-} {
-  const pick = (key: string): RawNetisClient[] =>
-    Array.isArray(data[key]) ? (data[key] as RawNetisClient[]) : [];
-
-  const wl24 = [...pick('wl_sta_list'), ...pick('wl24_sta_list')];
-  const wl5g = [...pick('wl5g_sta_list'), ...pick('wl_5g_sta_list')];
-  const all = [
-    ...pick('dhcp_list'),
-    ...pick('arp_list'),
-    ...pick('host_list'),
-    ...pick('lan_host_list'),
-    ...pick('client_list'),
-    ...wl24,
-    ...wl5g,
-  ];
-  return { wl24, wl5g, all };
-}
-
 function mergeRouterProfileData(
   profile: RouterProfile,
   data: Record<string, unknown>
 ): RouterProfile {
   const str = (key: string, fallback: string) =>
     typeof data[key] === 'string' && String(data[key]).trim() ? String(data[key]).trim() : fallback;
+
+  const rawLink = String(
+    data.link_status ?? data.wan_link_status ?? data.pppoe_status ?? data.wan_status ?? ''
+  ).toLowerCase();
+  const nextLinkStatus =
+    rawLink === '1' || rawLink === 'connected' || rawLink === 'up'
+      ? 'Connected'
+      : rawLink === '0' || rawLink === 'disconnected' || rawLink === 'down'
+        ? 'Disconnected'
+        : profile.wan.linkStatus;
 
   return {
     ...profile,
@@ -264,6 +459,7 @@ function mergeRouterProfileData(
       secondaryDns: str('dns2', str('wan_dns2', profile.wan.secondaryDns)),
       username: str('pppoe_user', profile.wan.username),
       mac: str('wan_mac', profile.wan.mac),
+      linkStatus: nextLinkStatus,
     },
     lan: {
       ...profile.lan,
@@ -286,7 +482,7 @@ function parseNetisStateResponse(
 ): ConnectedDevice[] {
   const { wl24, wl5g, all } = extractClientArrays(data);
   if (all.length === 0) {
-    return existingDevices;
+    return [];
   }
 
   const wl24Macs = new Set<string>();
@@ -298,7 +494,7 @@ function parseNetisStateResponse(
   const discoveredByMac = new Map<string, ConnectedDevice>();
 
   for (const item of all) {
-    const rawMac = item.mac || item.mac_addr;
+    const rawMac = item.mac || item.mac_addr || item.hwaddr;
     if (!rawMac) continue;
     const mac = normalizeMac(rawMac);
     const prev = existingByMac.get(mac);
@@ -329,30 +525,41 @@ function parseNetisStateResponse(
     });
   }
 
-  return discoveredByMac.size > 0 ? Array.from(discoveredByMac.values()) : existingDevices;
+  return Array.from(discoveredByMac.values());
 }
 
 async function tryNetisSessionLogin(profile: RouterProfile): Promise<void> {
   if (!profile.adminUsername.trim() || !profile.adminPassword.trim()) return;
-  const loginPaths = ['/login.cgi', '/cgi-bin-igd/login.cgi'];
+  const loginPaths = [
+    '/login.cgi',
+    '/cgi-bin-igd/login.cgi',
+    '/cgi-bin/login.cgi',
+    '/goform/login',
+  ];
   const body = new URLSearchParams({
     username: profile.adminUsername,
     password: profile.adminPassword,
     user: profile.adminUsername,
     pass: profile.adminPassword,
+    login_name: profile.adminUsername,
+    login_pwd: profile.adminPassword,
   }).toString();
 
   for (const path of loginPaths) {
     try {
-      await fetch(getTargetEndpoint(profile, path), {
+      const res = await routerHttpRequest({
+        profile,
+        path,
         method: 'POST',
-        headers: buildHeaders(profile, 'application/x-www-form-urlencoded'),
         body,
-        credentials: 'include',
-        signal: AbortSignal.timeout(2500),
+        contentType: 'application/x-www-form-urlencoded',
+        timeoutMs: 2500,
       });
+      if (res.ok && capturedSessionCookie) {
+        break;
+      }
     } catch {
-      // Best-effort cookie login probe
+      // Best-effort session login probe
     }
   }
 }
@@ -367,19 +574,11 @@ export async function fetchLiveClientsFromRouter(
   endpointUsed?: string;
   message: string;
 }> {
-  if (profile.connectionMode === 'staged') {
-    return {
-      ok: false,
-      devices: existingDevices,
-      message: 'Offline Policy Staging is active. To read live MACs from 192.168.1.254, use the compiled Android APK (Direct Router HTTP) or run Termux Bridge.',
-    };
-  }
-
   if (isHttpsBrowserMixedContentRisk(profile)) {
     return {
       ok: false,
       devices: existingDevices,
-      message: `Chrome blocks HTTPS web pages from opening http://${profile.routerIp}. Install the GitHub Android APK (uses native HTTP) or switch to Android Termux Bridge.`,
+      message: `HTTPS browser preview cannot open http://${profile.routerIp} directly. Install the Android APK (uses native CapacitorHttp) or switch to Local HTTP Bridge.`,
     };
   }
 
@@ -397,6 +596,10 @@ export async function fetchLiveClientsFromRouter(
       body: 'mode_name=netcore_get&no=no',
     },
     {
+      path: '/cgi-bin-igd/netcore_get.cgi?mode_name=netcore_get&no=no',
+      method: 'GET',
+    },
+    {
       path: '/netcore_get.cgi?mode_name=netcore_get&no=no',
       method: 'GET',
     },
@@ -405,29 +608,31 @@ export async function fetchLiveClientsFromRouter(
       method: 'POST',
       body: 'mode_name=netcore_get&no=no',
     },
+    {
+      path: '/cgi-bin/skk_get.cgi',
+      method: 'POST',
+      body: 'mode_name=netcore_get&no=no',
+    },
   ];
 
   const attemptErrors: string[] = [];
 
   for (const probe of probes) {
-    const url = getTargetEndpoint(profile, probe.path);
     try {
-      const response = await fetch(url, {
+      const response = await routerHttpRequest({
+        profile,
+        path: probe.path,
         method: probe.method,
-        headers: buildHeaders(
-          profile,
-          probe.method === 'POST' ? 'application/x-www-form-urlencoded' : undefined
-        ),
         body: probe.body,
-        credentials: 'include',
-        signal: AbortSignal.timeout(4000),
+        contentType: probe.method === 'POST' ? 'application/x-www-form-urlencoded' : undefined,
+        timeoutMs: 4500,
       });
 
       if (response.status === 401 || response.status === 403) {
         return {
           ok: false,
           devices: existingDevices,
-          message: `Router ${profile.routerIp} rejected login (HTTP ${response.status}). Check username (${profile.adminUsername}) and password.`,
+          message: `Router ${profile.routerIp} rejected authentication (HTTP ${response.status}). Check username (${profile.adminUsername}) and password.`,
         };
       }
 
@@ -436,10 +641,14 @@ export async function fetchLiveClientsFromRouter(
         continue;
       }
 
-      const rawText = await response.text();
-      const parsed = parseNetisJson(rawText);
+      const parsed = parseNetisJson(response.bodyText);
       if (!parsed) {
-        attemptErrors.push(`${probe.path}: non-JSON response`);
+        const lower = response.bodyText.toLowerCase();
+        if (lower.includes('login') || lower.includes('password')) {
+          attemptErrors.push(`${probe.path}: login page returned (verify password)`);
+        } else {
+          attemptErrors.push(`${probe.path}: non-JSON response`);
+        }
         continue;
       }
 
@@ -455,7 +664,7 @@ export async function fetchLiveClientsFromRouter(
         devices: updatedDevices,
         updatedProfile,
         endpointUsed: probe.path,
-        message: `Connected to ${profile.routerIp} via ${probe.path} — ${updatedDevices.length} MACs synced.`,
+        message: `Connected to ${profile.routerIp} (${probe.path}) — ${updatedDevices.length} live client(s) read.`,
       };
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Unreachable';
@@ -468,38 +677,34 @@ export async function fetchLiveClientsFromRouter(
     devices: existingDevices,
     message:
       profile.connectionMode === 'bridge'
-        ? `Termux Bridge (${profile.bridgeUrl}) is not responding. Run "node netis-bridge.mjs" in Termux while on ${profile.wireless.ssid5g}.`
-        : `Could not reach http://${profile.routerIp} (${attemptErrors[0] ?? 'Timeout'}). Ensure phone is on ${profile.wireless.ssid24} / ${profile.wireless.ssid5g} and mobile data isn't overriding LAN routing.`,
+        ? `Termux Bridge (${profile.bridgeUrl}) unreachable. Run "node netis-bridge.mjs" in Termux while connected to ${profile.wireless.ssid5g}.`
+        : `Could not reach http://${profile.routerIp} (${attemptErrors[0] ?? 'Timeout'}). Ensure phone is connected to ${profile.wireless.ssid24} / ${profile.wireless.ssid5g} with mobile data off or Wi-Fi priority active.`,
   };
 }
 
 export async function pushPayloadsToRouter(
   profile: RouterProfile,
   payloads: NetisCgiPayload[]
-): Promise<{ ok: boolean; mode: 'synced' | 'staged' | 'error'; message: string }> {
-  if (profile.connectionMode === 'staged') {
-    return {
-      ok: true,
-      mode: 'staged',
-      message: `${payloads.length} Netis N2v2 rule batches staged locally.`,
-    };
-  }
-
+): Promise<{ ok: boolean; mode: 'synced' | 'error'; message: string }> {
   if (isHttpsBrowserMixedContentRisk(profile)) {
     return {
       ok: false,
       mode: 'error',
-      message: `Chrome blocks HTTPS -> http://${profile.routerIp}. Use the GitHub Android APK or Termux Bridge.`,
+      message: `HTTPS browser cannot send commands to http://${profile.routerIp}. Run inside the Android APK or use Local HTTP Bridge.`,
     };
   }
 
   await tryNetisSessionLogin(profile);
 
-  const setEndpoints = ['/cgi-bin-igd/netcore_set.cgi', '/netcore_set.cgi'];
+  const setEndpoints = [
+    '/cgi-bin-igd/netcore_set.cgi',
+    '/netcore_set.cgi',
+    '/cgi-bin/netis.cgi',
+    '/cgi-bin/skk_set.cgi',
+  ];
   let activeSetEndpoint = setEndpoints[0];
 
   try {
-    // Probe which set endpoint exists with the first batch
     for (let i = 0; i < payloads.length; i++) {
       const batch = payloads[i];
       const formBody = new URLSearchParams(batch.params).toString();
@@ -508,25 +713,36 @@ export async function pushPayloadsToRouter(
 
       const endpointsToTry = i === 0 ? setEndpoints : [activeSetEndpoint];
       for (const ep of endpointsToTry) {
-        const response = await fetch(getTargetEndpoint(profile, ep), {
+        const response = await routerHttpRequest({
+          profile,
+          path: ep,
           method: 'POST',
-          headers: buildHeaders(profile, 'application/x-www-form-urlencoded'),
           body: formBody,
-          credentials: 'include',
-          signal: AbortSignal.timeout(4500),
+          contentType: 'application/x-www-form-urlencoded',
+          timeoutMs: 5000,
         });
         lastStatus = response.status;
-        if (response.ok) {
-          activeSetEndpoint = ep;
-          sent = true;
-          break;
-        }
+
         if (response.status === 401 || response.status === 403) {
           return {
             ok: false,
             mode: 'error',
             message: `Router authentication failed (HTTP ${response.status}). Check username and password.`,
           };
+        }
+
+        if (response.ok) {
+          const lower = response.bodyText.toLowerCase();
+          if (lower.includes('<html') && lower.includes('login')) {
+            return {
+              ok: false,
+              mode: 'error',
+              message: `Router redirected to login page on ${ep}. Enter the correct router password.`,
+            };
+          }
+          activeSetEndpoint = ep;
+          sent = true;
+          break;
         }
       }
 
@@ -542,14 +758,14 @@ export async function pushPayloadsToRouter(
     return {
       ok: true,
       mode: 'synced',
-      message: `Applied ${payloads.length} Netis N2v2 configurations to ${profile.routerIp}.`,
+      message: `Applied ${payloads.length} rule batches to ${profile.routerIp} (${activeSetEndpoint}).`,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'Network unreachable';
     return {
       ok: false,
       mode: 'error',
-      message: `Could not reach ${profile.routerIp} (${detail}). Connect Android to ${profile.wireless.ssid5g}.`,
+      message: `Router action failed for ${profile.routerIp} (${detail}). Ensure phone is connected to ${profile.wireless.ssid5g}.`,
     };
   }
 }

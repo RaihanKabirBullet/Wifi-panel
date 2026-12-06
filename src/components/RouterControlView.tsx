@@ -30,6 +30,8 @@ interface RouterControlViewProps {
   payloads: NetisCgiPayload[];
   syncStatus: SyncStatus;
   isPolling: boolean;
+  autoRefreshEnabled: boolean;
+  onToggleAutoRefresh: () => void;
   onUpdateProfile: (patch: Partial<RouterProfile>) => void;
   onUpdateWireless: (patch: Partial<RouterProfile['wireless']>) => void;
   onUpdateWan: (patch: Partial<RouterProfile['wan']>) => void;
@@ -42,6 +44,8 @@ export const RouterControlView: React.FC<RouterControlViewProps> = ({
   payloads,
   syncStatus,
   isPolling,
+  autoRefreshEnabled,
+  onToggleAutoRefresh,
   onUpdateProfile,
   onUpdateWireless,
   onUpdateWan,
@@ -131,23 +135,18 @@ export const RouterControlView: React.FC<RouterControlViewProps> = ({
         </div>
 
         {/* Mode Selector */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {(
             [
               {
                 mode: 'direct' as ConnectionMode,
-                title: 'Direct Router HTTP (GitHub APK)',
-                desc: `Connects straight to http://${profile.routerIp} inside the compiled Android APK (cleartext HTTP enabled).`,
+                title: 'Direct Router HTTP (Android APK)',
+                desc: `Connects directly to http://${profile.routerIp} inside the compiled Android APK using native CapacitorHttp (cleartext HTTP enabled).`,
               },
               {
                 mode: 'bridge' as ConnectionMode,
                 title: 'Android Termux Bridge',
-                desc: 'For Chrome HTTPS PWA: relays requests via http://127.0.0.1:8787 to your local router.',
-              },
-              {
-                mode: 'staged' as ConnectionMode,
-                title: 'Offline Policy Staging',
-                desc: 'Edit rules anywhere, preview Netis CGI commands, and sync once connected to your Wi-Fi.',
+                desc: 'For Chrome HTTPS browser preview: relays requests via http://127.0.0.1:8787 to your local Netis router.',
               },
             ]
           ).map((item) => {
@@ -227,6 +226,27 @@ export const RouterControlView: React.FC<RouterControlViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Live Auto-Refresh Policy */}
+        <label className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex items-center justify-between gap-4 cursor-pointer">
+          <div className="flex items-start gap-3">
+            <RefreshCw className="w-5 h-5 text-[#0264C8] shrink-0 mt-0.5" />
+            <div>
+              <span className="block text-sm font-bold text-slate-900">
+                Real-Time MAC Polling (Every 10s)
+              </span>
+              <span className="block text-xs text-slate-600 mt-0.5">
+                Automatically polls {profile.routerIp} for newly connected Wi-Fi and LAN cable clients while the app is open.
+              </span>
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={autoRefreshEnabled}
+            onChange={onToggleAutoRefresh}
+            className="h-5 w-5 rounded border-slate-300 text-[#0264C8] focus:ring-[#0264C8] shrink-0"
+          />
+        </label>
 
         {/* Wired Cable Auto-Allow Policy */}
         <label className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex items-center justify-between gap-4 cursor-pointer">

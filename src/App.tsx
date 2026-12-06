@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ShieldCheck,
   Smartphone,
@@ -14,12 +14,15 @@ import {
 import {
   AccessState,
   ConnectedDevice,
+  ConnectionMode,
   RouterProfile,
   SyncStatus,
 } from './types/netis';
 import {
   buildNetisCgiPayloads,
   fetchLiveClientsFromRouter,
+  isCapacitorNative,
+  isHttpsBrowserMixedContentRisk,
   pushPayloadsToRouter,
 } from './services/netisProtocol';
 import { AccessGateView } from './components/AccessGateView';
@@ -36,6 +39,21 @@ const STORAGE_KEY = 'netisgate_n2_state_v3';
 interface PersistedState {
   profile: RouterProfile;
   devices: ConnectedDevice[];
+}
+
+function normalizeConnectionMode(mode: unknown): ConnectionMode {
+  return mode === 'bridge' ? 'bridge' : 'direct';
+}
+
+function sanitizeProfile(profile: RouterProfile): RouterProfile {
+  return {
+    ...INITIAL_ROUTER_PROFILE,
+    ...profile,
+    connectionMode: normalizeConnectionMode(profile.connectionMode),
+    wan: { ...INITIAL_ROUTER_PROFILE.wan, ...profile.wan },
+    lan: { ...INITIAL_ROUTER_PROFILE.lan, ...profile.lan },
+    wireless: { ...INITIAL_ROUTER_PROFILE.wireless, ...profile.wireless },
+  };
 }
 
 function normalizeDevicesWithCableRule(
@@ -55,24 +73,26 @@ function loadInitialState(): PersistedState {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
       if (parsed.profile && Array.isArray(parsed.devices)) {
+        const cleanProfile = sanitizeProfile(parsed.profile);
         return {
-          profile: parsed.profile,
+          profile: cleanProfile,
           devices: normalizeDevicesWithCableRule(
             parsed.devices,
-            parsed.profile.autoAllowCableConnections ?? true
+            cleanProfile.autoAllowCableConnections ?? true
           ),
         };
       }
     }
-    // Clear legacy cached fake devices while keeping user's router profile if present
-    const legacyRaw = localStorage.getItem('netisgate_n2_state_v2') || localStorage.getItem('netisgate_n2_state_v1');
+    const legacyRaw =
+      localStorage.getItem('netisgate_n2_state_v2') ||
+      localStorage.getItem('netisgate_n2_state_v1');
     localStorage.removeItem('netisgate_n2_state_v1');
     localStorage.removeItem('netisgate_n2_state_v2');
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw) as Partial<PersistedState>;
       if (legacy.profile) {
         return {
-          profile: legacy.profile,
+          profile: sanitizeProfile(legacy.profile),
           devices: [],
         };
       }
@@ -94,12 +114,17 @@ export default function App() {
   const [editingDevice, setEditingDevice] = useState<ConnectedDevice | null>(null);
   const [hasPendingSync, setHasPendingSync] = useState(false);
   const [isPolling, setIsPolling] = useState(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
   const [toast, setToast] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     state: 'idle',
-    message: 'Ready to scan MACs or push Netis N2v2 policies.',
+    message: `Ready for live HTTP connection to ${initial.profile.routerIp}.`,
     lastSyncedAt: null,
   });
+
+  const latestRef = useRef({ profile, devices });
+  latestRef.current = { profile, devices };
+  const isBusyRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -114,62 +139,148 @@ export default function App() {
     [profile, devices]
   );
 
-  const showToast = (kind: 'ok' | 'warn', text: string) => {
+  const showToast = useCallback((kind: 'ok' | 'warn', text: string) => {
     setToast({ kind, text });
     window.setTimeout(() => {
       setToast((current) => (current?.text === text ? null : current));
-    }, 3800);
+    }, 4200);
+  }, []);
+
+  const pollRouterClients = useCallback(
+    async (interactive: boolean) => {
+      if (isBusyRef.current) return;
+      const { profile: currProfile, devices: currDevices } = latestRef.current;
+
+      if (!interactive && isHttpsBrowserMixedContentRisk(currProfile)) {
+        return;
+      }
+
+      isBusyRef.current = true;
+      setIsPolling(true);
+      if (interactive) {
+        setSyncStatus((prev) => ({
+          state: 'syncing',
+          message: `Connecting to ${currProfile.routerIp} for live MAC addresses...`,
+          lastSyncedAt: prev.lastSyncedAt,
+        }));
+      }
+
+      try {
+        const result = await fetchLiveClientsFromRouter(currProfile, currDevices);
+        const nowStr = new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+
+        if (result.ok) {
+          setDevices(result.devices);
+          if (result.updatedProfile) {
+            setProfile(result.updatedProfile);
+          }
+          setSyncStatus({
+            state: 'success',
+            message: result.message,
+            lastSyncedAt: nowStr,
+          });
+          if (interactive) {
+            showToast('ok', result.message);
+          }
+        } else {
+          setSyncStatus((prev) => ({
+            state: 'error',
+            message: result.message,
+            lastSyncedAt: prev.lastSyncedAt,
+          }));
+          if (interactive) {
+            showToast('warn', result.message);
+          }
+        }
+      } finally {
+        isBusyRef.current = false;
+        setIsPolling(false);
+      }
+    },
+    [showToast]
+  );
+
+  // Initial automatic scan inside Android APK or Termux bridge, plus 10s real-time polling
+  useEffect(() => {
+    const canPoll =
+      isCapacitorNative() ||
+      profile.connectionMode === 'bridge' ||
+      !isHttpsBrowserMixedContentRisk(profile);
+
+    if (canPoll && (isCapacitorNative() || profile.connectionMode === 'bridge')) {
+      void pollRouterClients(false);
+    }
+
+    if (!autoRefreshEnabled || !canPoll) return;
+
+    const interval = window.setInterval(() => {
+      void pollRouterClients(false);
+    }, 10000);
+
+    return () => window.clearInterval(interval);
+  }, [autoRefreshEnabled, profile.connectionMode, profile.routerIp, pollRouterClients]);
+
+  const executeRouterPolicyPush = async (
+    nextProfile: RouterProfile,
+    nextDevices: ConnectedDevice[],
+    successMessage: string,
+    onSuccessCommit: () => void
+  ) => {
+    isBusyRef.current = true;
+    setSyncStatus((prev) => ({
+      state: 'syncing',
+      message: `Sending command to ${nextProfile.routerIp}...`,
+      lastSyncedAt: prev.lastSyncedAt,
+    }));
+
+    try {
+      const nextPayloads = buildNetisCgiPayloads(nextProfile, nextDevices);
+      const pushRes = await pushPayloadsToRouter(nextProfile, nextPayloads);
+      const nowStr = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      if (pushRes.ok) {
+        onSuccessCommit();
+        setHasPendingSync(false);
+        setSyncStatus({
+          state: 'success',
+          message: pushRes.message,
+          lastSyncedAt: nowStr,
+        });
+        showToast('ok', successMessage);
+      } else {
+        setSyncStatus((prev) => ({
+          state: 'error',
+          message: pushRes.message,
+          lastSyncedAt: prev.lastSyncedAt,
+        }));
+        showToast('warn', pushRes.message);
+      }
+    } finally {
+      isBusyRef.current = false;
+    }
   };
 
-  const handleToggleZeroTrust = () => {
-    setProfile((prev) => {
-      const next = !prev.zeroTrustGateEnabled;
-      showToast(
-        'ok',
-        next
-          ? 'Wi-Fi Gate active: new Wi-Fi MACs require one-click Allow Internet.'
-          : 'Wi-Fi Gate paused: new Wi-Fi devices receive internet automatically.'
-      );
-      return { ...prev, zeroTrustGateEnabled: next };
-    });
-    setHasPendingSync(true);
+  const handleToggleZeroTrust = async () => {
+    const nextGate = !profile.zeroTrustGateEnabled;
+    const nextProfile: RouterProfile = { ...profile, zeroTrustGateEnabled: nextGate };
+    await executeRouterPolicyPush(
+      nextProfile,
+      devices,
+      nextGate
+        ? `Wi-Fi Gate enabled on ${profile.routerIp}: new Wi-Fi MACs require Allow Internet.`
+        : `Wi-Fi Gate paused on ${profile.routerIp}: new Wi-Fi MACs receive internet automatically.`,
+      () => setProfile(nextProfile)
+    );
   };
 
   const handleRefreshLiveClients = async () => {
-    setIsPolling(true);
-    setSyncStatus({
-      state: 'syncing',
-      message: `Polling ${profile.routerIp} for live MAC addresses...`,
-      lastSyncedAt: syncStatus.lastSyncedAt,
-    });
-
-    const result = await fetchLiveClientsFromRouter(profile, devices);
-    setIsPolling(false);
-
-    const nowStr = new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-
-    if (result.ok) {
-      setDevices(result.devices);
-      if (result.updatedProfile) {
-        setProfile(result.updatedProfile);
-      }
-      setSyncStatus({
-        state: 'success',
-        message: result.message,
-        lastSyncedAt: nowStr,
-      });
-      showToast('ok', result.message);
-    } else {
-      setSyncStatus({
-        state: 'error',
-        message: result.message,
-        lastSyncedAt: syncStatus.lastSyncedAt,
-      });
-      showToast('warn', result.message);
-    }
+    await pollRouterClients(true);
   };
 
   const handleQuickApprove = async (deviceId: string, limitKbps: number) => {
@@ -180,127 +291,120 @@ export default function App() {
             accessState: 'approved' as AccessState,
             downloadLimitKbps: limitKbps,
             uploadLimitKbps: limitKbps > 0 ? Math.max(512, Math.round(limitKbps / 4)) : 0,
-            liveDownKbps: limitKbps > 0 ? Math.min(limitKbps, 940) : 1280,
-            liveUpKbps: 180,
+            liveDownKbps: limitKbps > 0 ? Math.min(limitKbps, 940) : d.liveDownKbps,
           }
         : d
     );
-    setDevices(updatedDevices);
-    setHasPendingSync(true);
-
     const targetDev = updatedDevices.find((d) => d.id === deviceId);
-    if (profile.connectionMode !== 'staged') {
-      const nextPayloads = buildNetisCgiPayloads(profile, updatedDevices);
-      const pushRes = await pushPayloadsToRouter(profile, nextPayloads);
-      if (pushRes.ok) {
-        setHasPendingSync(false);
-        showToast(
-          'ok',
-          `Allowed internet for ${targetDev?.mac ?? 'device'} on ${profile.routerIp}.`
-        );
-        return;
-      }
-    }
-
-    showToast(
-      'ok',
+    const msg =
       limitKbps > 0
-        ? `Allowed ${targetDev?.mac ?? 'device'} with ${Math.round(limitKbps / 1024)} Mbps limit.`
-        : `Allowed internet for ${targetDev?.mac ?? 'device'}.`
+        ? `Allowed ${targetDev?.mac ?? 'device'} on ${profile.routerIp} (${Math.round(limitKbps / 1024)} Mbps cap).`
+        : `Allowed internet for ${targetDev?.mac ?? 'device'} on ${profile.routerIp}.`;
+
+    await executeRouterPolicyPush(profile, updatedDevices, msg, () =>
+      setDevices(updatedDevices)
     );
   };
 
-  const handleBlockDevice = (deviceId: string) => {
-    setDevices((prev) =>
-      prev.map((d) =>
-        d.id === deviceId && d.band !== 'LAN Cable'
-          ? {
-              ...d,
-              accessState: 'blocked',
-              liveDownKbps: 0,
-              liveUpKbps: 0,
-            }
-          : d
-      )
+  const handleBlockDevice = async (deviceId: string) => {
+    const targetDev = devices.find((d) => d.id === deviceId);
+    if (!targetDev || targetDev.band === 'LAN Cable') return;
+
+    const updatedDevices = devices.map((d) =>
+      d.id === deviceId
+        ? {
+            ...d,
+            accessState: 'blocked' as AccessState,
+            liveDownKbps: 0,
+            liveUpKbps: 0,
+          }
+        : d
     );
-    setHasPendingSync(true);
-    showToast('warn', 'Wi-Fi device internet blocked.');
+
+    await executeRouterPolicyPush(
+      profile,
+      updatedDevices,
+      `Blocked internet for ${targetDev.mac} on ${profile.routerIp}.`,
+      () => setDevices(updatedDevices)
+    );
   };
 
-  const handleQuickAccessChange = (deviceId: string, nextState: AccessState) => {
+  const handleQuickAccessChange = async (deviceId: string, nextState: AccessState) => {
     if (nextState === 'approved') {
-      void handleQuickApprove(deviceId, 0);
+      await handleQuickApprove(deviceId, 0);
       return;
     }
-    setDevices((prev) =>
-      prev.map((d) =>
-        d.id === deviceId && d.band !== 'LAN Cable'
-          ? {
-              ...d,
-              accessState: nextState,
-              liveDownKbps: 0,
-              liveUpKbps: 0,
-            }
-          : d
-      )
+    await handleBlockDevice(deviceId);
+  };
+
+  const handleSaveDevice = async (updated: ConnectedDevice) => {
+    const updatedDevices = devices.map((d) => (d.id === updated.id ? updated : d));
+    await executeRouterPolicyPush(
+      profile,
+      updatedDevices,
+      `Applied rule for ${updated.name} (${updated.mac}) on ${profile.routerIp}.`,
+      () => {
+        setDevices(updatedDevices);
+        setEditingDevice(null);
+      }
     );
-    setHasPendingSync(true);
-    showToast('warn', 'Wi-Fi device internet blocked.');
   };
 
-  const handleSaveDevice = (updated: ConnectedDevice) => {
-    setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-    setEditingDevice(null);
-    setHasPendingSync(true);
-    showToast('ok', `Saved rule for ${updated.name} (${updated.mac}).`);
+  const handleAddDevice = async (device: ConnectedDevice) => {
+    const updatedDevices = [device, ...devices];
+    await executeRouterPolicyPush(
+      profile,
+      updatedDevices,
+      `Bound MAC ${device.mac} (${device.ip}) on ${profile.routerIp}.`,
+      () => setDevices(updatedDevices)
+    );
   };
 
-  const handleAddDevice = (device: ConnectedDevice) => {
-    setDevices((prev) => [device, ...prev]);
-    setHasPendingSync(true);
-    showToast('ok', `Bound MAC ${device.mac} to ${device.ip}.`);
-  };
+  const handleToggleWanLink = async () => {
+    const nextStatus =
+      profile.wan.linkStatus === 'Connected' ? 'Disconnected' : 'Connected';
+    const nextProfile: RouterProfile = {
+      ...profile,
+      wan: { ...profile.wan, linkStatus: nextStatus },
+    };
 
-  const handleToggleWanLink = () => {
-    setProfile((prev) => {
-      const nextStatus =
-        prev.wan.linkStatus === 'Connected' ? 'Disconnected' : 'Connected';
-      showToast(
-        nextStatus === 'Connected' ? 'ok' : 'warn',
-        `PPPoE WAN ${nextStatus === 'Connected' ? 'reconnected' : 'disconnected'}.`
-      );
-      return {
-        ...prev,
-        wan: { ...prev.wan, linkStatus: nextStatus },
-      };
-    });
-    setHasPendingSync(true);
+    await executeRouterPolicyPush(
+      nextProfile,
+      devices,
+      `PPPoE WAN ${nextStatus === 'Connected' ? 'connected' : 'disconnected'} on ${profile.routerIp}.`,
+      () => setProfile(nextProfile)
+    );
   };
 
   const handlePushToRouter = async () => {
-    setSyncStatus({
+    isBusyRef.current = true;
+    setSyncStatus((prev) => ({
       state: 'syncing',
-      message: `Applying ${payloads.length} Netis N2v2 batches...`,
-      lastSyncedAt: syncStatus.lastSyncedAt,
-    });
+      message: `Applying ${payloads.length} Netis N2v2 batches to ${profile.routerIp}...`,
+      lastSyncedAt: prev.lastSyncedAt,
+    }));
 
-    const result = await pushPayloadsToRouter(profile, payloads);
-    const nowStr = new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+    try {
+      const result = await pushPayloadsToRouter(profile, payloads);
+      const nowStr = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
 
-    setSyncStatus({
-      state: result.mode === 'synced' ? 'success' : result.mode === 'staged' ? 'staged' : 'error',
-      message: result.message,
-      lastSyncedAt: result.ok ? nowStr : syncStatus.lastSyncedAt,
-    });
+      setSyncStatus((prev) => ({
+        state: result.ok ? 'success' : 'error',
+        message: result.message,
+        lastSyncedAt: result.ok ? nowStr : prev.lastSyncedAt,
+      }));
 
-    if (result.ok) {
-      setHasPendingSync(false);
-      showToast('ok', result.message);
-    } else {
-      showToast('warn', result.message);
+      if (result.ok) {
+        setHasPendingSync(false);
+        showToast('ok', result.message);
+      } else {
+        showToast('warn', result.message);
+      }
+    } finally {
+      isBusyRef.current = false;
     }
   };
 
@@ -392,6 +496,7 @@ export default function App() {
           <AccessGateView
             profile={profile}
             devices={devices}
+            syncStatus={syncStatus}
             isPolling={isPolling}
             onToggleZeroTrust={handleToggleZeroTrust}
             onRefreshLiveClients={handleRefreshLiveClients}
@@ -420,6 +525,8 @@ export default function App() {
             payloads={payloads}
             syncStatus={syncStatus}
             isPolling={isPolling}
+            autoRefreshEnabled={autoRefreshEnabled}
+            onToggleAutoRefresh={() => setAutoRefreshEnabled((v) => !v)}
             onUpdateProfile={(patch) => {
               setProfile((prev) => {
                 const next = { ...prev, ...patch };
