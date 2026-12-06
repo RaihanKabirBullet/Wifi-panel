@@ -1,0 +1,6 @@
+{
+  "name": "NetisGate N2",
+  "description": "Android control center for Netis N2v2 Wi-Fi admin panel: live MAC discovery, one-click internet approval, bandwidth throttling, and automatic cable access.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
